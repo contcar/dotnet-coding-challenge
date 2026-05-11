@@ -6,6 +6,10 @@ public class SimpleObjectCache<TKey, TValue> : ISimpleObjectCache<TKey, TValue>
     where TKey : struct
     where TValue : class
 {
+    /// <summary>
+    /// Dictionary<TKey,TValue> is not safe for concurrent access, under the race of 50 threads it corrupts its internal state causing lost writes and exceptions. 
+    /// Fixed by replacing it with ConcurrentDictionary<TKey,TValue>.
+    /// </summary>
     private readonly ConcurrentDictionary<TKey, TValue> _store = new();
 
     public Task AddAsync(TKey key, TValue value)
