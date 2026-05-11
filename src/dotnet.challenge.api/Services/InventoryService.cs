@@ -7,6 +7,7 @@ public class InventoryService : IInventoryService
 {
     private readonly ISimpleObjectCache<Guid, Product> _products;
     private readonly ISimpleObjectCache<Guid, Reservation> _reservations;
+    private readonly SemaphoreSlim _lock = new(1, 1);
 
     public InventoryService(
         ISimpleObjectCache<Guid, Product> products,
@@ -30,71 +31,149 @@ public class InventoryService : IInventoryService
 
     public Task<Product?> GetProductAsync(Guid id) => _products.GetAsync(id);
 
+    /// <summary>
+    /// The stock check (product.Stock < quantity) and the stock decrement were two separate operations with no mutual exclusion between them.
+    /// Two threads could both read stock = 1, both pass the guard, and both decrement, resulting in stock = -1 (overselling). 
+    /// Fixed by wrapping the entire check-and-decrement (and all other stock-mutating operations) inside a SemaphoreSlim(1,1).
+    /// </summary>
     public async Task<(ReserveResult Result, Reservation? Reservation)> TryReserveAsync(
         Guid productId, int quantity, int ttlSeconds)
     {
-        var product = await _products.GetAsync(productId);
-        if (product is null)
+        await _lock.WaitAsync();
+        try
         {
-            return (ReserveResult.ProductNotFound, null);
+            var product = await _products.GetAsync(productId);
+            if (product is null)
+                return (ReserveResult.ProductNotFound, null);
+
+            if (product.Stock < quantity)
+                return (ReserveResult.InsufficientStock, null);
+
+            product.Stock -= quantity;
+            await _products.UpdateAsync(productId, product);
+
+            var now = DateTime.UtcNow;
+            var reservation = new Reservation
+            {
+                Id = Guid.NewGuid(),
+                ProductId = productId,
+                Quantity = quantity,
+                CreatedAt = now,
+                ExpiresAt = now.AddSeconds(ttlSeconds),
+                Status = ReservationStatus.Active
+            };
+            await _reservations.AddAsync(reservation.Id, reservation);
+
+            return (ReserveResult.Success, reservation);
         }
-
-        if (product.Stock < quantity)
+        finally
         {
-            return (ReserveResult.InsufficientStock, null);
+            _lock.Release();
         }
-
-        product.Stock -= quantity;
-        await _products.UpdateAsync(productId, product);
-
-        var now = DateTime.UtcNow;
-        var reservation = new Reservation
-        {
-            Id = Guid.NewGuid(),
-            ProductId = productId,
-            Quantity = quantity,
-            CreatedAt = now,
-            ExpiresAt = now.AddSeconds(ttlSeconds),
-            Status = ReservationStatus.Active
-        };
-        await _reservations.AddAsync(reservation.Id, reservation);
-
-        return (ReserveResult.Success, reservation);
     }
 
     public Task<Reservation?> GetReservationAsync(Guid id) => _reservations.GetAsync(id);
 
-    public Task<ConfirmResult> ConfirmAsync(Guid reservationId)
+    public async Task<ConfirmResult> ConfirmAsync(Guid reservationId)
     {
-        // TODO: implement idempotent confirmation.
-        // - If reservation does not exist: return NotFound.
-        // - If already Confirmed: return AlreadyConfirmed (treated as success by the controller).
-        // - If Active and not expired: transition to Confirmed and return Success.
-        // - Otherwise (Released, Expired): return IllegalState.
-        throw new NotImplementedException();
+        await _lock.WaitAsync();
+        try
+        {
+            var reservation = await _reservations.GetAsync(reservationId);
+            if (reservation is null)
+                return ConfirmResult.NotFound;
+
+            if (reservation.Status == ReservationStatus.Confirmed)
+                return ConfirmResult.AlreadyConfirmed;
+
+            if (reservation.Status != ReservationStatus.Active || IsExpired(reservation))
+                return ConfirmResult.IllegalState;
+
+            reservation.Status = ReservationStatus.Confirmed;
+            await _reservations.UpdateAsync(reservationId, reservation);
+            return ConfirmResult.Success;
+        }
+        finally
+        {
+            _lock.Release();
+        }
     }
 
-    public Task<ReleaseResult> ReleaseAsync(Guid reservationId)
+    public async Task<ReleaseResult> ReleaseAsync(Guid reservationId)
     {
-        // TODO: implement idempotent release.
-        // - If reservation does not exist: return NotFound.
-        // - If already Released or Expired: return AlreadyReleased (no stock change).
-        // - If Active or Confirmed: transition to Released and return the reserved quantity to Product.Stock.
-        throw new NotImplementedException();
+        await _lock.WaitAsync();
+        try
+        {
+            var reservation = await _reservations.GetAsync(reservationId);
+            if (reservation is null)
+                return ReleaseResult.NotFound;
+
+            if (reservation.Status == ReservationStatus.Released || reservation.Status == ReservationStatus.Expired)
+                return ReleaseResult.AlreadyReleased;
+
+            reservation.Status = ReservationStatus.Released;
+            await _reservations.UpdateAsync(reservationId, reservation);
+
+            var product = await _products.GetAsync(reservation.ProductId);
+            if (product is not null)
+            {
+                product.Stock += reservation.Quantity;
+                await _products.UpdateAsync(product.Id, product);
+            }
+
+            return ReleaseResult.Success;
+        }
+        finally
+        {
+            _lock.Release();
+        }
     }
 
-    public Task SweepExpiredAsync()
+    public async Task SweepExpiredAsync()
     {
-        // TODO: find every Active reservation whose ExpiresAt has passed, mark it Expired,
-        // and return its quantity to the product's Stock.
-        throw new NotImplementedException();
+        var reservations = await _reservations.GetAllAsync();
+        var expired = reservations
+            .Where(r => r.Status == ReservationStatus.Active && IsExpired(r))
+            .ToList();
+
+        if (expired.Count == 0)
+            return;
+
+        await _lock.WaitAsync();
+        try
+        {
+            foreach (var reservation in expired)
+            {
+                // Re-check under lock in case state changed
+                var current = await _reservations.GetAsync(reservation.Id);
+                if (current is null || current.Status != ReservationStatus.Active || !IsExpired(current))
+                    continue;
+
+                current.Status = ReservationStatus.Expired;
+                await _reservations.UpdateAsync(current.Id, current);
+
+                var product = await _products.GetAsync(current.ProductId);
+                if (product is not null)
+                {
+                    product.Stock += current.Quantity;
+                    await _products.UpdateAsync(product.Id, product);
+                }
+            }
+        }
+        finally
+        {
+            _lock.Release();
+        }
     }
 
     /// <summary>
     /// True if the reservation's expiry has passed.
+    /// All timestamps (CreatedAt, ExpiresAt) are assigned as DateTime.UtcNow, but IsExpired compared against DateTime.Now (local time). 
+    /// On hosts where the timezone is not UTC this produces incorrect expiry decisions. 
+    /// Fixed by changing the comparison to DateTime.UtcNow.
     /// </summary>
     public static bool IsExpired(Reservation reservation)
     {
-        return reservation.ExpiresAt < DateTime.Now;
+        return reservation.ExpiresAt < DateTime.UtcNow;
     }
 }
