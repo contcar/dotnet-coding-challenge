@@ -72,7 +72,26 @@ public class InventoryService : IInventoryService
         }
     }
 
-    public Task<Reservation?> GetReservationAsync(Guid id) => _reservations.GetAsync(id);
+    public async Task<Reservation?> GetReservationAsync(Guid id)
+    {
+        var reservation = await _reservations.GetAsync(id);
+        if (reservation is null || reservation.Status != ReservationStatus.Active || !IsExpired(reservation))
+            return reservation;
+
+        // Lazily expire on read so the caller always sees the correct state,
+        // even if the background sweeper hasn't run yet.
+        await _lock.WaitAsync();
+        try
+        {
+            var current = await _reservations.GetAsync(id);
+            await TryExpireReservationAsync(current);
+            return current;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
 
     public async Task<ConfirmResult> ConfirmAsync(Guid reservationId)
     {
@@ -146,23 +165,33 @@ public class InventoryService : IInventoryService
             {
                 // Re-check under lock in case state changed
                 var current = await _reservations.GetAsync(reservation.Id);
-                if (current is null || current.Status != ReservationStatus.Active || !IsExpired(current))
-                    continue;
-
-                current.Status = ReservationStatus.Expired;
-                await _reservations.UpdateAsync(current.Id, current);
-
-                var product = await _products.GetAsync(current.ProductId);
-                if (product is not null)
-                {
-                    product.Stock += current.Quantity;
-                    await _products.UpdateAsync(product.Id, product);
-                }
+                await TryExpireReservationAsync(current);
             }
         }
         finally
         {
             _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Marks a reservation as Expired and restores its stock to the owning product.
+    /// Must be called with <see cref="_lock"/> already held.
+    /// No-ops if the reservation is null, not Active, or not yet expired.
+    /// </summary>
+    private async Task TryExpireReservationAsync(Reservation? reservation)
+    {
+        if (reservation is null || reservation.Status != ReservationStatus.Active || !IsExpired(reservation))
+            return;
+
+        reservation.Status = ReservationStatus.Expired;
+        await _reservations.UpdateAsync(reservation.Id, reservation);
+
+        var product = await _products.GetAsync(reservation.ProductId);
+        if (product is not null)
+        {
+            product.Stock += reservation.Quantity;
+            await _products.UpdateAsync(product.Id, product);
         }
     }
 
