@@ -154,4 +154,34 @@ public class InventoryServiceTests
         var p = await svc.GetProductAsync(product.Id);
         p!.Stock.Should().Be(3); // stock still decremented
     }
+
+    [Fact]
+    public async Task GetReservation_ExpiredActive_LazilyExpiresAndRestoresStock()
+    {
+        // Get must return the correct state even before the background sweeper runs.
+        var svc = NewService();
+        var product = await svc.CreateProductAsync("Widget", 5);
+        var (_, reservation) = await svc.TryReserveAsync(product.Id, 2, ttlSeconds: -1); // already expired
+
+        var r = await svc.GetReservationAsync(reservation!.Id);
+
+        r!.Status.Should().Be(ReservationStatus.Expired);
+        var p = await svc.GetProductAsync(product.Id);
+        p!.Stock.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task GetReservation_ExpiredActiveReadTwice_StockRestoredExactlyOnce()
+    {
+        // Idempotency of lazy expiry: stock must not be double-incremented.
+        var svc = NewService();
+        var product = await svc.CreateProductAsync("Widget", 5);
+        var (_, reservation) = await svc.TryReserveAsync(product.Id, 2, ttlSeconds: -1);
+
+        await svc.GetReservationAsync(reservation!.Id);
+        await svc.GetReservationAsync(reservation.Id);
+
+        var p = await svc.GetProductAsync(product.Id);
+        p!.Stock.Should().Be(5);
+    }
 }
