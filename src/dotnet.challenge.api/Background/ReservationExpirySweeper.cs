@@ -19,23 +19,30 @@ public class ReservationExpirySweeper : IHostedService
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _ = Task.Run(() => Loop(cancellationToken));
+        _ = Task.Run(() => LoopAsync(cancellationToken), cancellationToken);
         return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
-    private void Loop(CancellationToken ct)
+    private async Task LoopAsync(CancellationToken ct)
     {
-        while (true)
+        while (!ct.IsCancellationRequested)
         {
-            Thread.Sleep(TimeSpan.FromSeconds(1));
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
 
             try
             {
                 using var scope = _services.CreateScope();
                 var inventory = scope.ServiceProvider.GetRequiredService<IInventoryService>();
-                inventory.SweepExpiredAsync().GetAwaiter().GetResult();
+                await inventory.SweepExpiredAsync();
             }
             catch (Exception ex)
             {
