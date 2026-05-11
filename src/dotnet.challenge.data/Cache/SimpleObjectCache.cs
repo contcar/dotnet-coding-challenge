@@ -38,10 +38,7 @@ public class SimpleObjectCache<TKey, TValue> : ISimpleObjectCache<TKey, TValue>
 
     public Task UpdateAsync(TKey key, TValue value)
     {
-        if (_store.ContainsKey(key))
-        {
-            _store[key] = value;
-        }
+        _store[key] = value;
         return Task.CompletedTask;
     }
 }
